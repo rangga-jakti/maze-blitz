@@ -1,74 +1,29 @@
-"""Fastest exact solver for 64-Maze Blitz, v3.
+"""64-Maze Blitz solver v4: fewest S-to-E steps per maze, or -1.
 
-Reads the batch of mazes from /input/<id>.in and writes one answer per
-maze to /output/<id>.out: the fewest steps from S to E, or -1.
-
-Two bidirectional breadth-first searches share one layout: the maze
-slice of the input, R rows of C cells each followed by its LF, so the
-stride is C + 1 and the newline column is a wall that stops steps from
-wrapping between rows.
-
-First a monotone fast exit: if a path using only steps toward E
-exists, found by a row or column bitset DP whose horizontal smear is
-one carry trick, the answer is the Manhattan distance, the lower
-bound, so it is exact and no search runs at all.
-
-Wide mazes run on a bipartite bitboard. The stride is made odd
-(padding one wall column when C is odd), so index parity is checker
-parity and the maze splits into two half-size big integers, one per
-colour, parsed from the even and odd bytes of the translated slice.
-Dilating a frontier crosses to the other colour with three shifts
-and three ORs; a shared remaining mask per colour records every cell
-either side has claimed. The sides expand alternately, their depths
-never differ by more than one, and the first dilation that touches
-the other frontier crosses an edge of a shortest path, which fixes
-the answer. Contact can only happen on one side's expansions, the
-side fixed by the parity of S against E, so the other side skips the
-test. An empty frontier means that side's whole component was
-explored without meeting the other side, so the answer is -1.
-
-Narrow mazes (perfect, serpentine and spiral corridors, where the
-answer can run to thousands of levels and a bitboard pays full width
-for a one-cell frontier) run on cells instead: one bytearray holds
-walls, open cells and both sides' visited marks, the smaller frontier
-expands one level at a time, and a one-cell frontier walks its
-corridor lazily, stepping until a branch, a dead end or contact with
-the other side. Straight runs are jumped in one go: C-speed regex
-scans find the end of the run and the first side opening above or
-below it, so a 117-cell serpentine row costs a few scans instead of
-117 Python steps. Contact during a walk or jump is exact by the same
-disjoint-visited argument: before it, no path of the current depth sum
-or less exists, and the contact step exhibits one.
-
-The switch is measured, not guessed: a maze over 52% open goes to the
-bitboard, and so does a sparser maze whose cycle count (edges minus
-open cells, both counted on the bipartite boards) exceeds 1% of its
-open cells, which is what separates braided mazes from perfect ones
-of the same density. Everything else stays on cells.
-
-Deterministic, standard library only: no network, no clock. The input
-and output directories default to /input and /output and may be pointed
-elsewhere with MAKEFUN_INPUT_DIR and MAKEFUN_OUTPUT_DIR for local tests.
+Reads /input/<id>.in, writes /output/<id>.out (env overrides for
+local tests). No re import: it costs more CPU than the practice
+solve, so corridor scans use bytes.find. Routes: monotone bitset
+DP proving the Manhattan bound, bidirectional BFS on a bipartite
+bitboard for wide mazes, bidirectional cell BFS with lazy corridor
+walks for narrow ones. Over 52% open, or cycles over 1% of open
+cells, goes bitboard.
 """
 
 import os
-import re
 
-OPEN = 46  # ord('.')
+OPEN = 46
 TAB_BITS = bytes.maketrans(b".#SE\n", b"10110")
 TAB_GRID = bytes.maketrans(b"\n", b"#")
-NOTOPEN = re.compile(rb"[^.]")
-SIDE = {1: re.compile(rb"[.\x01]"), 2: re.compile(rb"[.\x02]")}
-OWN_BYTES = {1: b"\x01", 2: b"\x02"}
+BAD = (b"#", b"\x01", b"\x02")
+SIDE = {1: (b".", b"\x01"), 2: (b".", b"\x02")}
+OWN = {1: b"\x01", 2: b"\x02"}
 
 
 def monotone(bits, width, r_s, c_s, r_e, c_e):
     """Manhattan distance if a toward-E-only path exists, else None.
 
-    DP over the rows (or columns, whichever is fewer) between S and E:
-    dp holds the columns reachable in the current row, and the carry
-    trick smears each reachable cell along its open run toward E's
-    column in one arithmetic step, since a wall bit stops the carry.
+    Row (or column) DP: dp is the reachable set in the current line,
+    and one carry trick smears it along each open run toward E.
     """
     dr = abs(r_e - r_s)
     dc = abs(c_e - c_s)
@@ -106,13 +61,12 @@ def monotone(bits, width, r_s, c_s, r_e, c_e):
 
 
 def boards(chunk, bits, width, r_s, r_e, s_off, e_off, size):
-    """Parse the bipartite boards and the route counts.
+    """Bipartite boards plus open-cell and cycle counts.
 
-    Returns (rem_e, rem_o, m, a_even, p_s, p_e, f_s, f_e, verts,
-    cycles): remaining masks with S and E already claimed, the half
-    stride, which dilation formula the even board uses, each side's
-    colour and frontier bit, the open cell count, and the cycle count
-    (edges minus open cells, counted only when the route needs it).
+    Returns remaining masks (S and E claimed), half stride, which
+    dilation formula the even board uses, each side's colour and
+    frontier bit, open count, and cycles (edges minus open cells,
+    counted only when the route choice needs it).
     """
     if width % 2 == 0:
         bits = chunk.replace(b"\n", b"\n#").translate(TAB_BITS)
@@ -135,8 +89,6 @@ def boards(chunk, bits, width, r_s, r_e, s_off, e_off, size):
             + (rem_o & (rem_e << (m + 1 - dlen))).bit_count()
             - verts
         )
-    # Bit positions run from the last cell, so the two dilation
-    # formulas swap with the board length difference.
     a_even = len(odd_b) == len(even_b)
     p_s = s_off & 1
     p_e = e_off & 1
@@ -156,101 +108,142 @@ def boards(chunk, bits, width, r_s, r_e, s_off, e_off, size):
 
 
 def solve_bits(board):
-    """Bidirectional bipartite bitboard BFS; fewest steps, or -1."""
+    """Bidirectional bipartite bitboard BFS, unrolled two rounds.
+
+    Sides expand alternately, depths within one, so the first
+    dilation touching the other frontier crosses a shortest path.
+    Contact can only occur on one side's expansions (fixed by the
+    S/E parity), so the other side skips the test. The frontier
+    term stays: a horizontal neighbour lands on the same slot of
+    the other colour's board.
+    """
     rem_e, rem_o, m, a_even, p_s, p_e, f_s, f_e = board[:8]
     contact_s = (p_s ^ p_e) == 1
-    d_s = 0
-    d_e = 0
+    s_a = (p_s == 0) == a_even
+    e_a = (p_e == 0) == a_even
+    mp1 = m + 1
+    d = 0
     while True:
-        if (p_s == 0) == a_even:
-            raw = f_s | (f_s << 1) | (f_s >> m) | (f_s << (m + 1))
+        # Round pair, first half: S then E at depth d.
+        if s_a:
+            raw = f_s | (f_s << 1) | (f_s >> m) | (f_s << mp1)
         else:
-            raw = f_s | (f_s >> 1) | (f_s >> (m + 1)) | (f_s << m)
+            raw = f_s | (f_s >> 1) | (f_s >> mp1) | (f_s << m)
         if contact_s and raw & f_e:
-            return d_s + 1 + d_e
+            return 2 * d + 1
         if p_s:
             f_s = raw & rem_e
-            if not f_s:
-                return -1
             rem_e ^= f_s
         else:
             f_s = raw & rem_o
-            if not f_s:
-                return -1
             rem_o ^= f_s
-        p_s ^= 1
-        d_s += 1
-        if (p_e == 0) == a_even:
-            raw = f_e | (f_e << 1) | (f_e >> m) | (f_e << (m + 1))
+        if not f_s:
+            return -1
+        if e_a:
+            raw = f_e | (f_e << 1) | (f_e >> m) | (f_e << mp1)
         else:
-            raw = f_e | (f_e >> 1) | (f_e >> (m + 1)) | (f_e << m)
+            raw = f_e | (f_e >> 1) | (f_e >> mp1) | (f_e << m)
         if not contact_s and raw & f_s:
-            return d_e + 1 + d_s
+            return 2 * d + 2
         if p_e:
             f_e = raw & rem_e
-            if not f_e:
-                return -1
             rem_e ^= f_e
         else:
             f_e = raw & rem_o
-            if not f_e:
-                return -1
             rem_o ^= f_e
-        p_e ^= 1
-        d_e += 1
+        if not f_e:
+            return -1
+        # Second half: colours and formulas both flipped.
+        if s_a:
+            raw = f_s | (f_s >> 1) | (f_s >> mp1) | (f_s << m)
+        else:
+            raw = f_s | (f_s << 1) | (f_s >> m) | (f_s << mp1)
+        if contact_s and raw & f_e:
+            return 2 * d + 3
+        if p_s:
+            f_s = raw & rem_o
+            rem_o ^= f_s
+        else:
+            f_s = raw & rem_e
+            rem_e ^= f_s
+        if not f_s:
+            return -1
+        if e_a:
+            raw = f_e | (f_e >> 1) | (f_e >> mp1) | (f_e << m)
+        else:
+            raw = f_e | (f_e << 1) | (f_e >> m) | (f_e << mp1)
+        if not contact_s and raw & f_s:
+            return 2 * d + 4
+        if p_e:
+            f_e = raw & rem_o
+            rem_o ^= f_e
+        else:
+            f_e = raw & rem_e
+            rem_e ^= f_e
+        if not f_e:
+            return -1
+        d += 2
 
 
 def solve_bits_full(open_mask, width, size, s_off, e_off):
-    """Bidirectional full bitboard BFS for small mazes, or -1."""
+    """Bidirectional full bitboard BFS for small mazes."""
     f_s = 1 << (size - 1 - s_off)
     f_e = 1 << (size - 1 - e_off)
     rem = open_mask ^ f_s ^ f_e
-    d_s = 0
-    d_e = 0
+    d = 0
     w = width
     while True:
-        raw = (f_s << 1) | (f_s >> 1) | (f_s << w) | (f_s >> w)
+        raw = f_s | (f_s << 1) | (f_s >> 1) | (f_s << w) | (f_s >> w)
         if raw & f_e:
-            return d_s + 1 + d_e
+            return 2 * d + 1
         f_s = raw & rem
         if not f_s:
             return -1
         rem ^= f_s
-        d_s += 1
-        raw = (f_e << 1) | (f_e >> 1) | (f_e << w) | (f_e >> w)
+        raw = f_e | (f_e << 1) | (f_e >> 1) | (f_e << w) | (f_e >> w)
         if raw & f_s:
-            return d_e + 1 + d_s
+            return 2 * d + 2
         f_e = raw & rem
         if not f_e:
             return -1
         rem ^= f_e
-        d_e += 1
+        d += 1
+
+
+def fmin(buf, subs, lo, hi):
+    """First index in buf[lo:hi] holding any of subs, or -1."""
+    best = -1
+    for s in subs:
+        i = buf.find(s, lo, hi)
+        if i >= 0 and (best < 0 or i < best):
+            best = i
+    return best
 
 
 def corridor_jump(grid, w, cell, nb, own, other):
-    """Jump along a straight corridor from cell toward nb.
+    """Jump a straight corridor from cell toward open neighbour nb.
 
-    nb is an open unvisited neighbour and the corridor continues
-    straight. Every jumped cell is marked own. Returns (0, target),
-    target the last cell jumped to (the first cell with a side opening,
-    or the run's last cell), or (1, steps) when the run reaches a cell
-    visited by the other side with no branch before it, steps the
-    distance from cell to that cell.
+    Marks jumped cells own. Returns (0, target), target the first
+    cell with a side opening or the run's last cell, or (1, steps)
+    when the run reaches the other side's mark with no branch
+    before it, steps the distance from cell to that cell. Scans
+    are bytes.find over the run and its two side lines.
     """
     step = nb - cell
     side = SIDE[other]
-    own_b = OWN_BYTES[own]
+    own_b = OWN[own]
     if step == 1:
         row_end = cell - (cell % w) + w
-        m = NOTOPEN.search(grid, nb, row_end)
-        p = m.start() if m else row_end
+        p = fmin(grid, BAD, nb, row_end)
+        if p < 0:
+            p = row_end
         q = -1
-        m = side.search(grid, nb - w, p - w)
-        if m:
-            q = m.start() + w
-        m = side.search(grid, nb + w, p + w)
-        if m and (q < 0 or m.start() - w < q):
-            q = m.start() - w
+        i = fmin(grid, side, nb - w, p - w)
+        if i >= 0:
+            q = i + w
+        i = fmin(grid, side, nb + w, p + w)
+        if i >= 0 and (q < 0 or i - w < q):
+            q = i - w
         if q >= 0:
             grid[nb:q + 1] = own_b * (q - nb + 1)
             return 0, q
@@ -261,16 +254,17 @@ def corridor_jump(grid, w, cell, nb, own, other):
     if step == -1:
         row_start = cell - (cell % w)
         seg = bytes(grid[row_start:cell][::-1])
-        m = NOTOPEN.search(seg)
-        run = m.start() if m else len(seg)
+        run = fmin(seg, BAD, 0, len(seg))
+        if run < 0:
+            run = len(seg)
         p = cell - 1 - run
         q = -1
-        m = side.search(bytes(grid[row_start - w:cell - w][::-1]), 0, run)
-        if m:
-            q = cell - 1 - m.start()
-        m = side.search(bytes(grid[row_start + w:cell + w][::-1]), 0, run)
-        if m and (q < 0 or cell - 1 - m.start() > q):
-            q = cell - 1 - m.start()
+        i = fmin(bytes(grid[row_start - w:cell - w][::-1]), side, 0, run)
+        if i >= 0:
+            q = cell - 1 - i
+        i = fmin(bytes(grid[row_start + w:cell + w][::-1]), side, 0, run)
+        if i >= 0 and (q < 0 or cell - 1 - i > q):
+            q = cell - 1 - i
         if q >= 0:
             grid[q:cell] = own_b * (cell - q)
             return 0, q
@@ -280,16 +274,17 @@ def corridor_jump(grid, w, cell, nb, own, other):
         return 0, p + 1
     if step == w:
         seg = bytes(grid[nb::w])
-        m = NOTOPEN.search(seg)
-        run = m.start() if m else len(seg)
+        run = fmin(seg, BAD, 0, len(seg))
+        if run < 0:
+            run = len(seg)
         p = nb + run * w
         q = -1
-        m = side.search(bytes(grid[nb - 1:nb - 1 + run * w:w]))
-        if m:
-            q = nb + m.start() * w
-        m = side.search(bytes(grid[nb + 1:nb + 1 + run * w:w]))
-        if m and (q < 0 or nb + m.start() * w < q):
-            q = nb + m.start() * w
+        i = fmin(bytes(grid[nb - 1:nb - 1 + run * w:w]), side, 0, run)
+        if i >= 0:
+            q = nb + i * w
+        i = fmin(bytes(grid[nb + 1:nb + 1 + run * w:w]), side, 0, run)
+        if i >= 0 and (q < 0 or nb + i * w < q):
+            q = nb + i * w
         if q >= 0:
             grid[nb:q + w:w] = own_b * ((q - nb) // w + 1)
             return 0, q
@@ -298,16 +293,17 @@ def corridor_jump(grid, w, cell, nb, own, other):
         grid[nb:p:w] = own_b * run
         return 0, p - w
     seg = bytes(grid[nb::-w])
-    m = NOTOPEN.search(seg)
-    run = m.start() if m else len(seg)
+    run = fmin(seg, BAD, 0, len(seg))
+    if run < 0:
+        run = len(seg)
     p = nb - run * w
     q = -1
-    m = side.search(bytes(grid[nb - 1::-w]), 0, run)
-    if m:
-        q = nb - m.start() * w
-    m = side.search(bytes(grid[nb + 1::-w]), 0, run)
-    if m and (q < 0 or nb - m.start() * w > q):
-        q = nb - m.start() * w
+    i = fmin(bytes(grid[nb - 1::-w]), side, 0, run)
+    if i >= 0:
+        q = nb - i * w
+    i = fmin(bytes(grid[nb + 1::-w]), side, 0, run)
+    if i >= 0 and (q < 0 or nb - i * w > q):
+        q = nb - i * w
     if q >= 0:
         grid[q:cell:w] = own_b * ((cell - q) // w)
         return 0, q
@@ -318,7 +314,7 @@ def corridor_jump(grid, w, cell, nb, own, other):
 
 
 def solve_cells(chunk, width, s_off, e_off):
-    """Bidirectional cell BFS with lazy corridor walks, or -1."""
+    """Bidirectional cell BFS with lazy corridor walks."""
     pad = b"#" * width
     grid = bytearray(pad + chunk.translate(TAB_GRID) + pad)
     start = s_off + width
@@ -327,21 +323,21 @@ def solve_cells(chunk, width, s_off, e_off):
     grid[goal] = 2
     front_s = [start]
     front_e = [goal]
+    ns = 1
+    ne = 1
     ds = 0
     de = 0
     w = width
     jump_cooldown = 0
     short_streak = 0
     while True:
-        if len(front_s) < len(front_e) or (
-            len(front_s) == len(front_e) and ds <= de
-        ):
-            front, own, other, depth, odepth = front_s, 1, 2, ds, de
+        if ns < ne or (ns == ne and ds <= de):
+            front, own, other, depth, odepth, nf = front_s, 1, 2, ds, de, ns
             side_s = True
         else:
-            front, own, other, depth, odepth = front_e, 2, 1, de, ds
+            front, own, other, depth, odepth, nf = front_e, 2, 1, de, ds, ne
             side_s = False
-        if len(front) == 1:
+        if nf == 1:
             cell = front[0]
             d = depth
             walked = 0
@@ -461,9 +457,9 @@ def solve_cells(chunk, width, s_off, e_off):
         if not nxt:
             return -1
         if side_s:
-            front_s, ds = nxt, nd
+            front_s, ds, ns = nxt, nd, len(nxt)
         else:
-            front_e, de = nxt, nd
+            front_e, de, ne = nxt, nd, len(nxt)
 
 
 def solve_batch(data):
@@ -490,7 +486,6 @@ def solve_batch(data):
         if abs(r_e - r_s) + abs(c_e - c_s) == 1:
             append("1")
             continue
-        # An isolated S or E settles the maze without any search.
         if (
             (c_s == 0 or chunk[s_off - 1] == 35)
             and (c_s == cols - 1 or chunk[s_off + 1] == 35)
@@ -514,9 +509,6 @@ def solve_batch(data):
             append(str(ans))
             continue
         ans = None
-        # A dense-looking head tries the monotone exit before the
-        # boards are parsed; the exact density gate below tries it
-        # for mazes whose head misleads.
         tried = bits.count(b"1", 0, 512) > 333
         if tried:
             ans = monotone(bits, width, r_s, c_s, r_e, c_e)
