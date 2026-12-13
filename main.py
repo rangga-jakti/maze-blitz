@@ -1,4 +1,4 @@
-"""64-Maze Blitz solver v4: fewest S-to-E steps per maze, or -1.
+"""64-Maze Blitz solver v5: fewest S-to-E steps per maze, or -1.
 
 Reads /input/<id>.in, writes /output/<id>.out (env overrides for
 local tests). No re import: it costs more CPU than the practice
@@ -6,7 +6,11 @@ solve, so corridor scans use bytes.find. Routes: monotone bitset
 DP proving the Manhattan bound, bidirectional BFS on a bipartite
 bitboard for wide mazes, bidirectional cell BFS with lazy corridor
 walks for narrow ones. Over 52% open, or cycles over 1% of open
-cells, goes bitboard.
+cells, goes bitboard. So does a sparse maze whose horizontal and
+vertical open-edge counts are balanced (ratio under 1.6): perfect
+mazes look like that and bitboard dilation beats cell walks there,
+while serpentine and spiral corridors are lopsided and keep the
+corridor jumps, which bitboard rounds would crawl through.
 """
 
 import os
@@ -65,8 +69,9 @@ def boards(chunk, bits, width, r_s, r_e, s_off, e_off, size):
 
     Returns remaining masks (S and E claimed), half stride, which
     dilation formula the even board uses, each side's colour and
-    frontier bit, open count, and cycles (edges minus open cells,
-    counted only when the route choice needs it).
+    frontier bit, open count, cycles (edges minus open cells), and
+    horizontal and vertical edge counts, the last three counted only
+    when the route choice needs them.
     """
     if width % 2 == 0:
         bits = chunk.replace(b"\n", b"\n#").translate(TAB_BITS)
@@ -80,15 +85,19 @@ def boards(chunk, bits, width, r_s, r_e, s_off, e_off, size):
     rem_o = int(odd_b, 2)
     verts = rem_e.bit_count() + rem_o.bit_count()
     cycles = 0
+    h_edges = 0
+    v_edges = 0
     if verts * 25 <= size * 13 and size >= 1500:
         dlen = len(even_b) - len(odd_b)
-        cycles = (
+        h_edges = (
             (rem_e & (rem_o << dlen)).bit_count()
             + (rem_o & (rem_e << (1 - dlen))).bit_count()
-            + (rem_e & (rem_o << (m + dlen))).bit_count()
-            + (rem_o & (rem_e << (m + 1 - dlen))).bit_count()
-            - verts
         )
+        v_edges = (
+            (rem_e & (rem_o << (m + dlen))).bit_count()
+            + (rem_o & (rem_e << (m + 1 - dlen))).bit_count()
+        )
+        cycles = h_edges + v_edges - verts
     a_even = len(odd_b) == len(even_b)
     p_s = s_off & 1
     p_e = e_off & 1
@@ -104,7 +113,7 @@ def boards(chunk, bits, width, r_s, r_e, s_off, e_off, size):
     else:
         f_e = 1 << (len(even_b) - 1 - e_off // 2)
         rem_e ^= f_e
-    return rem_e, rem_o, m, a_even, p_s, p_e, f_s, f_e, verts, cycles
+    return rem_e, rem_o, m, a_even, p_s, p_e, f_s, f_e, verts, cycles, h_edges, v_edges
 
 
 def solve_bits(board):
@@ -520,7 +529,11 @@ def solve_batch(data):
         if not tried and verts * 20 > size * 13:
             ans = monotone(bits, width, r_s, c_s, r_e, c_e)
         if ans is None:
-            if verts * 25 > size * 13 or board[9] * 100 > verts:
+            if (
+                verts * 25 > size * 13
+                or board[9] * 100 > verts
+                or (board[10] * 5 < board[11] * 8 and board[11] * 5 < board[10] * 8)
+            ):
                 ans = solve_bits(board)
             else:
                 ans = solve_cells(chunk, width, s_off, e_off)
