@@ -1,4 +1,4 @@
-"""Fastest exact solver for 64-Maze Blitz, v2.
+"""Fastest exact solver for 64-Maze Blitz, v3.
 
 Reads the batch of mazes from /input/<id>.in and writes one answer per
 maze to /output/<id>.out: the fewest steps from S to E, or -1.
@@ -8,19 +8,24 @@ slice of the input, R rows of C cells each followed by its LF, so the
 stride is C + 1 and the newline column is a wall that stops steps from
 wrapping between rows.
 
-Wide mazes run on a packed bitboard, one bit per cell in a Python big
-integer built by translating the slice to '0'/'1' bytes and parsing it
-in base 2. Dilating a frontier is four shifts and three ORs; a shared
-remaining mask records every cell either side has claimed, so each
-expansion is a dilation, a contact test against the other frontier,
-and one AND/XOR pair. The sides expand alternately, their depths never
-differ by more than one, and the first dilation that touches the other
-frontier crosses an edge of a shortest path, which fixes the answer.
-An empty frontier means that side's whole component was explored
-without meeting the other side, so the answer is -1. No per-level
-frontier size is measured: for a reachable maze the two depths sum to
-the answer however they are split, and bit_count on a 14k-bit frontier
-costs more than the dilation it would steer.
+First a monotone fast exit: if a path using only steps toward E
+exists, found by a row or column bitset DP whose horizontal smear is
+one carry trick, the answer is the Manhattan distance, the lower
+bound, so it is exact and no search runs at all.
+
+Wide mazes run on a bipartite bitboard. The stride is made odd
+(padding one wall column when C is odd), so index parity is checker
+parity and the maze splits into two half-size big integers, one per
+colour, parsed from the even and odd bytes of the translated slice.
+Dilating a frontier crosses to the other colour with three shifts
+and three ORs; a shared remaining mask per colour records every cell
+either side has claimed. The sides expand alternately, their depths
+never differ by more than one, and the first dilation that touches
+the other frontier crosses an edge of a shortest path, which fixes
+the answer. Contact can only happen on one side's expansions, the
+side fixed by the parity of S against E, so the other side skips the
+test. An empty frontier means that side's whole component was
+explored without meeting the other side, so the answer is -1.
 
 Narrow mazes (perfect, serpentine and spiral corridors, where the
 answer can run to thousands of levels and a bitboard pays full width
@@ -37,9 +42,9 @@ or less exists, and the contact step exhibits one.
 
 The switch is measured, not guessed: a maze over 52% open goes to the
 bitboard, and so does a sparser maze whose cycle count (edges minus
-open cells, both counted on the bitboard) exceeds 1% of its open
-cells, which is what separates braided mazes from perfect ones of the
-same density. Everything else stays on cells.
+open cells, both counted on the bipartite boards) exceeds 1% of its
+open cells, which is what separates braided mazes from perfect ones
+of the same density. Everything else stays on cells.
 
 Deterministic, standard library only: no network, no clock. The input
 and output directories default to /input and /output and may be pointed
@@ -57,31 +62,169 @@ SIDE = {1: re.compile(rb"[.\x01]"), 2: re.compile(rb"[.\x02]")}
 OWN_BYTES = {1: b"\x01", 2: b"\x02"}
 
 
-def solve_bits(open_mask, width, size, s_off, e_off):
-    """Bidirectional bitboard BFS; fewest steps from S to E, or -1."""
-    fs = 1 << (size - 1 - s_off)
-    fe = 1 << (size - 1 - e_off)
-    rem = open_mask ^ fs ^ fe
-    ds = 0
-    de = 0
+def monotone(bits, width, r_s, c_s, r_e, c_e):
+    """Manhattan distance if a toward-E-only path exists, else None.
+
+    DP over the rows (or columns, whichever is fewer) between S and E:
+    dp holds the columns reachable in the current row, and the carry
+    trick smears each reachable cell along its open run toward E's
+    column in one arithmetic step, since a wall bit stops the carry.
+    """
+    dr = abs(r_e - r_s)
+    dc = abs(c_e - c_s)
+    dp = 1
+    if dr <= dc:
+        lo = c_s if c_s < c_e else c_e
+        w = dc + 1
+        rev = c_e > c_s
+        pos = r_s * width + lo
+        step = width if r_e >= r_s else -width
+        for _ in range(dr + 1):
+            seg = bits[pos:pos + w]
+            m = int(seg[::-1], 2) if rev else int(seg, 2)
+            x = dp & m
+            if not x:
+                return None
+            dp = (((m + x) ^ m) & m) | x
+            pos += step
+        return dr + dc if (dp >> dc) & 1 else None
+    lo = r_s if r_s < r_e else r_e
+    w = dr + 1
+    rev = r_e > r_s
+    pos = lo * width + c_s
+    step = 1 if c_e >= c_s else -1
+    span = w * width
+    for _ in range(dc + 1):
+        seg = bits[pos:pos + span:width]
+        m = int(seg[::-1], 2) if rev else int(seg, 2)
+        x = dp & m
+        if not x:
+            return None
+        dp = (((m + x) ^ m) & m) | x
+        pos += step
+    return dr + dc if (dp >> dr) & 1 else None
+
+
+def boards(chunk, bits, width, r_s, r_e, s_off, e_off, size):
+    """Parse the bipartite boards and the route counts.
+
+    Returns (rem_e, rem_o, m, a_even, p_s, p_e, f_s, f_e, verts,
+    cycles): remaining masks with S and E already claimed, the half
+    stride, which dilation formula the even board uses, each side's
+    colour and frontier bit, the open cell count, and the cycle count
+    (edges minus open cells, counted only when the route needs it).
+    """
+    if width % 2 == 0:
+        bits = chunk.replace(b"\n", b"\n#").translate(TAB_BITS)
+        s_off += r_s
+        e_off += r_e
+        width += 1
+    m = (width - 1) // 2
+    even_b = bits[::2]
+    odd_b = bits[1::2]
+    rem_e = int(even_b, 2)
+    rem_o = int(odd_b, 2)
+    verts = rem_e.bit_count() + rem_o.bit_count()
+    cycles = 0
+    if verts * 25 <= size * 13 and size >= 1500:
+        dlen = len(even_b) - len(odd_b)
+        cycles = (
+            (rem_e & (rem_o << dlen)).bit_count()
+            + (rem_o & (rem_e << (1 - dlen))).bit_count()
+            + (rem_e & (rem_o << (m + dlen))).bit_count()
+            + (rem_o & (rem_e << (m + 1 - dlen))).bit_count()
+            - verts
+        )
+    # Bit positions run from the last cell, so the two dilation
+    # formulas swap with the board length difference.
+    a_even = len(odd_b) == len(even_b)
+    p_s = s_off & 1
+    p_e = e_off & 1
+    if p_s:
+        f_s = 1 << (len(odd_b) - 1 - s_off // 2)
+        rem_o ^= f_s
+    else:
+        f_s = 1 << (len(even_b) - 1 - s_off // 2)
+        rem_e ^= f_s
+    if p_e:
+        f_e = 1 << (len(odd_b) - 1 - e_off // 2)
+        rem_o ^= f_e
+    else:
+        f_e = 1 << (len(even_b) - 1 - e_off // 2)
+        rem_e ^= f_e
+    return rem_e, rem_o, m, a_even, p_s, p_e, f_s, f_e, verts, cycles
+
+
+def solve_bits(board):
+    """Bidirectional bipartite bitboard BFS; fewest steps, or -1."""
+    rem_e, rem_o, m, a_even, p_s, p_e, f_s, f_e = board[:8]
+    contact_s = (p_s ^ p_e) == 1
+    d_s = 0
+    d_e = 0
+    while True:
+        if (p_s == 0) == a_even:
+            raw = f_s | (f_s << 1) | (f_s >> m) | (f_s << (m + 1))
+        else:
+            raw = f_s | (f_s >> 1) | (f_s >> (m + 1)) | (f_s << m)
+        if contact_s and raw & f_e:
+            return d_s + 1 + d_e
+        if p_s:
+            f_s = raw & rem_e
+            if not f_s:
+                return -1
+            rem_e ^= f_s
+        else:
+            f_s = raw & rem_o
+            if not f_s:
+                return -1
+            rem_o ^= f_s
+        p_s ^= 1
+        d_s += 1
+        if (p_e == 0) == a_even:
+            raw = f_e | (f_e << 1) | (f_e >> m) | (f_e << (m + 1))
+        else:
+            raw = f_e | (f_e >> 1) | (f_e >> (m + 1)) | (f_e << m)
+        if not contact_s and raw & f_s:
+            return d_e + 1 + d_s
+        if p_e:
+            f_e = raw & rem_e
+            if not f_e:
+                return -1
+            rem_e ^= f_e
+        else:
+            f_e = raw & rem_o
+            if not f_e:
+                return -1
+            rem_o ^= f_e
+        p_e ^= 1
+        d_e += 1
+
+
+def solve_bits_full(open_mask, width, size, s_off, e_off):
+    """Bidirectional full bitboard BFS for small mazes, or -1."""
+    f_s = 1 << (size - 1 - s_off)
+    f_e = 1 << (size - 1 - e_off)
+    rem = open_mask ^ f_s ^ f_e
+    d_s = 0
+    d_e = 0
     w = width
     while True:
-        raw = (fs << 1) | (fs >> 1) | (fs << w) | (fs >> w)
-        if raw & fe:
-            return ds + 1 + de
-        fs = raw & rem
-        if not fs:
+        raw = (f_s << 1) | (f_s >> 1) | (f_s << w) | (f_s >> w)
+        if raw & f_e:
+            return d_s + 1 + d_e
+        f_s = raw & rem
+        if not f_s:
             return -1
-        rem ^= fs
-        ds += 1
-        raw = (fe << 1) | (fe >> 1) | (fe << w) | (fe >> w)
-        if raw & fs:
-            return de + 1 + ds
-        fe = raw & rem
-        if not fe:
+        rem ^= f_s
+        d_s += 1
+        raw = (f_e << 1) | (f_e >> 1) | (f_e << w) | (f_e >> w)
+        if raw & f_s:
+            return d_e + 1 + d_s
+        f_e = raw & rem
+        if not f_e:
             return -1
-        rem ^= fe
-        de += 1
+        rem ^= f_e
+        d_e += 1
 
 
 def corridor_jump(grid, w, cell, nb, own, other):
@@ -340,20 +483,55 @@ def solve_batch(data):
         size = rows * width
         chunk = data[pos:pos + size]
         pos += size
-        open_mask = int(chunk.translate(TAB_BITS), 2)
         s_off = chunk.find(b"S")
         e_off = chunk.find(b"E")
-        verts = open_mask.bit_count()
-        if verts * 25 > size * 13:
-            ans = solve_bits(open_mask, width, size, s_off, e_off)
-        elif size >= 1500 and (
-            (open_mask & (open_mask >> 1)).bit_count()
-            + (open_mask & (open_mask >> width)).bit_count()
-            - verts
-        ) * 100 > verts:
-            ans = solve_bits(open_mask, width, size, s_off, e_off)
-        else:
-            ans = solve_cells(chunk, width, s_off, e_off)
+        r_s, c_s = divmod(s_off, width)
+        r_e, c_e = divmod(e_off, width)
+        if abs(r_e - r_s) + abs(c_e - c_s) == 1:
+            append("1")
+            continue
+        # An isolated S or E settles the maze without any search.
+        if (
+            (c_s == 0 or chunk[s_off - 1] == 35)
+            and (c_s == cols - 1 or chunk[s_off + 1] == 35)
+            and (r_s == 0 or chunk[s_off - width] == 35)
+            and (r_s == rows - 1 or chunk[s_off + width] == 35)
+        ) or (
+            (c_e == 0 or chunk[e_off - 1] == 35)
+            and (c_e == cols - 1 or chunk[e_off + 1] == 35)
+            and (r_e == 0 or chunk[e_off - width] == 35)
+            and (r_e == rows - 1 or chunk[e_off + width] == 35)
+        ):
+            append("-1")
+            continue
+        bits = chunk.translate(TAB_BITS)
+        if size < 800:
+            open_mask = int(bits, 2)
+            if open_mask.bit_count() * 25 > size * 13:
+                ans = solve_bits_full(open_mask, width, size, s_off, e_off)
+            else:
+                ans = solve_cells(chunk, width, s_off, e_off)
+            append(str(ans))
+            continue
+        ans = None
+        # A dense-looking head tries the monotone exit before the
+        # boards are parsed; the exact density gate below tries it
+        # for mazes whose head misleads.
+        tried = bits.count(b"1", 0, 512) > 333
+        if tried:
+            ans = monotone(bits, width, r_s, c_s, r_e, c_e)
+            if ans is not None:
+                append(str(ans))
+                continue
+        board = boards(chunk, bits, width, r_s, r_e, s_off, e_off, size)
+        verts = board[8]
+        if not tried and verts * 20 > size * 13:
+            ans = monotone(bits, width, r_s, c_s, r_e, c_e)
+        if ans is None:
+            if verts * 25 > size * 13 or board[9] * 100 > verts:
+                ans = solve_bits(board)
+            else:
+                ans = solve_cells(chunk, width, s_off, e_off)
         append(str(ans))
     return answers
 
