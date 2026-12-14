@@ -1,4 +1,4 @@
-# 64-Maze Blitz: bipartite bitboard + lazy corridor, edge-balance routing, v5, 18085 bytes
+# 64-Maze Blitz: bipartite bitboard + lazy corridor, 2-tier lazy compile, v6, 16721 bytes
 
 [![make.fun](https://make.fun/badge/u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142.svg)](https://make.fun/bounty/u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142)
 [![rank](https://make.fun/badge/u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142/rangga-jakti/maze-blitz/rank.svg)](https://make.fun/bounty/u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142/leaderboard)
@@ -6,24 +6,20 @@
 
 Entry for the [make.fun bounty](https://make.fun/bounty/u-bryanphan-64-maze-blitz-fastest-python-solver-wins-c2420142): for each maze in a batch, the fewest steps from S to E, or -1.
 
-## What changed in v5
+## What changed in v6
 
-Route choice. v4 sent a maze to the bipartite bitboard BFS only when over 52% open or cycles over 1% of open cells, and everything else to the lazy-corridor cell BFS. Perfect mazes are sparse and acyclic, so they took the cell route, and they were the slowest suite by far. Forcing bitboard everywhere fixed perfect mazes but made far serpentine corridors 9.4x slower, because dilation rounds scale with path length while corridor jumps do not.
-
-v5 splits the cycle count it already computes into horizontal and vertical open-edge counts (the same four bit_count terms, grouped by direction) and routes by edge balance: a sparse maze whose horizontal and vertical edge counts are within a factor of 1.6 goes bitboard. Perfect mazes are balanced; serpentine and spiral corridors are lopsided and keep corridor jumps. The counts are computed only for sparse mazes of at least 1,500 cells, where the choice is open, so dense mazes pay nothing.
-
-Everything else is v4: no `re` import (it costs more CPU than the practice solve), corridor scans by `bytes.find`, monotone bitset DP proving the Manhattan bound, bitboard BFS unrolled two rounds with the contact test only on the parity side that can touch.
+Compile diet only. The algorithms and routing are v5 unchanged: bipartite bitboard BFS, lazy corridor cell BFS, monotone bitset DP, edge-balance routing. The corridor tier, the monotone tier and the small-maze tier ship as string literals and compile on first use, so a run whose mazes never take those routes never pays their compile time. Module compile measured locally: 4.94 ms for v5, 2.22 ms for v6, medians of 50.
 
 ## Measured speed
 
-Local host, medians of 41 interleaved runs per suite, v5 against v4, synthetic suites mimicking the hidden tests plus far-end adversarial variants:
+Local host, end-to-end subprocess medians of 11 interleaved runs per suite, 31 mazes of 60 to 120 rows and columns per suite, v6 against v5:
 
-- Perfect mazes: 13.5 ms vs 18.6 ms, 0.73x; perfect with S and E in opposite corners: 0.88x
-- Serpentine far ends (answers over 4,000): 0.999x, the lopsided guard keeps corridor jumps
-- Random, dense, rooms, open, pocket, spiral, braided: 0.98x to 1.02x, no suite regresses
-- Sum over 13 suites: 67.8 ms vs 76.2 ms, 0.89x
+- Open 0.907x, random 30% walls 0.902x, random 45% walls 0.917x
+- Perfect 0.936x, rooms 0.921x, pocket 0.914x
+- Serpentine 1.003x: the corridor tier compiles there, as designed
+- Public practice batch 1.015x: small mazes trigger the lazy tiers
 
-Correctness: all 3 public examples match exactly, and 1,600 generated mazes of ten kinds (open, random at three densities, perfect, braided, serpentine, spiral, pocket, rooms) at sizes 9 to 120 with both parities of C match a plain reference BFS, 0 mismatches.
+Correctness: 700 generated mazes of seven kinds at sizes 2 to 120 match a plain reference BFS, 0 mismatches, same as v5 on the same corpus.
 
 ## Run
 
